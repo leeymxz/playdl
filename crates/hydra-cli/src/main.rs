@@ -519,7 +519,7 @@ async fn async_main() -> std::process::ExitCode {
         Some(cli::Command::Update { json, beta }) => {
             return update::run(*json, *beta).await;
         }
-        Some(cli::Command::Video {
+        Some(cli::        Command::Video {
             url,
             output,
             list_formats,
@@ -528,9 +528,10 @@ async fn async_main() -> std::process::ExitCode {
             get_url,
             ytdlp,
             cookies,
+            watch,
         }) => {
             let code = video::run(
-                url,
+                url.as_deref(),
                 video::VideoOpts {
                     output: output.clone(),
                     list_formats: *list_formats,
@@ -539,6 +540,7 @@ async fn async_main() -> std::process::ExitCode {
                     get_url: *get_url,
                     ytdlp: ytdlp.clone(),
                     cookies: cookies.clone(),
+                    watch: watch.clone(),
                 },
             );
             return std::process::ExitCode::from(code as u8);

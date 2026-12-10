@@ -1100,8 +1100,9 @@ pub enum Command {
     /// The resulting file is written to the current directory.
     Video {
         /// The video page URL (YouTube, Bilibili, Douyin, TikTok, ...).
+        /// Optional when using --watch.
         #[arg(value_name = "URL")]
-        url: String,
+        url: Option<String>,
 
         /// Output file name (default: the video's own title + extension).
         #[arg(short = 'o', long, value_name = "FILE")]
@@ -1134,6 +1135,12 @@ pub enum Command {
         /// extension (EditThisCookie / Get cookies.txt) to use.
         #[arg(long, value_name = "FILE")]
         cookies: Option<PathBuf>,
+
+        /// Watch a wx_channel (微信视频号下载助手) log file and auto-download
+        /// newly signed 视频号 media links as they appear. Pass the log path,
+        /// or `auto` to probe the usual install locations.
+        #[arg(long, value_name = "PATH")]
+        watch: Option<String>,
     },
 
     /// Download WeChat Channels (视频号) media you already have links for.

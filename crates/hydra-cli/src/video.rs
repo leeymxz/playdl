@@ -193,8 +193,165 @@ fn which(name: &str) -> std::io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// Probe the usual wx_channel install locations for its log file.
+fn find_wxchannel_log() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for drive in ["C:", "D:", "E:", "F:"] {
+        for base in [
+            format!(r"{drive}\Program Files\wx_channel_v5.7.23\logs\wx_channel.log"),
+            format!(r"{drive}\Program Files\wx_channel\logs\wx_channel.log"),
+            format!(r"{drive}\迅雷云盘\微信视频号下载助手-wx_channel v5.6.1\logs\wx_channel.log"),
+            format!(r"{drive}\迅雷云盘\微信视频号下载助手-wx_channel v5.7.23\logs\wx_channel.log"),
+        ] {
+            candidates.push(std::path::PathBuf::from(base));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(local)
+                .join("wx_channel")
+                .join("logs")
+                .join("wx_channel.log"),
+        );
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Parse a wx_channel `[视频信息] ... 标题=...  URL=...` line into
+/// (clean_filename_stem, signed_url).
+fn parse_channel_line(line: &str) -> Option<(String, String)> {
+    if !line.contains("视频信息") || !line.contains("finder.video.qq.com") {
+        return None;
+    }
+    let title = line
+        .split("标题=")
+        .nth(1)
+        .and_then(|s| s.split('|').next())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("视频号视频");
+    let url = line
+        .split("URL=")
+        .nth(1)
+        .and_then(|s| s.split(['|', ' ']).next())
+        .map(|s| s.trim())
+        .filter(|s| s.starts_with("http"))?;
+    // Filenames cannot contain these on Windows.
+    let stem: String = title
+        .chars()
+        .map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    let stem = stem.trim().chars().take(80).collect::<String>();
+    Some((if stem.is_empty() { "视频号视频".into() } else { stem }, url.to_string()))
+}
+
+/// Watch a wx_channel log and download every newly captured Channels link.
+/// The helper handles WeChat injection/decryption; PlayDL handles the
+/// accelerated transfer. Runs until interrupted (Ctrl+C).
+fn watch_mode(target: &str, opts: &VideoOpts) -> i32 {
+    use std::collections::HashSet;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let log_path = if target.eq_ignore_ascii_case("auto") {
+        match find_wxchannel_log() {
+            Some(p) => p,
+            None => {
+                eprintln!("playdl video --watch: 未找到 wx_channel 日志。");
+                eprintln!("  请手动指定，例如：");
+                eprintln!("  playdl video --watch \"E:\\Program Files\\wx_channel_v5.7.23\\logs\\wx_channel.log\"");
+                return 1;
+            }
+        }
+    } else {
+        std::path::PathBuf::from(target)
+    };
+    if !log_path.exists() {
+        eprintln!("playdl video --watch: 日志不存在: {}", log_path.display());
+        return 1;
+    }
+
+    eprintln!("playdl video: 正在监听视频号日志");
+    eprintln!("  {}", log_path.display());
+    eprintln!("  打开微信视频号并播放视频，新的视频会自动下载。Ctrl+C 退出。");
+    eprintln!();
+
+    let mut file = match std::fs::File::open(&log_path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("playdl video --watch: 无法打开日志: {e}");
+            return 1;
+        }
+    };
+    // Start at the end: only links captured from now on are downloaded.
+    let mut pos = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(pos));
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut seq: u32 = 0;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let len = match std::fs::metadata(&log_path) {
+            Ok(m) => m.len(),
+            Err(_) => continue,
+        };
+        if len < pos {
+            // Truncated/rotated: restart from the beginning of the new file.
+            pos = 0;
+            let _ = file.seek(SeekFrom::Start(0));
+        }
+        if len == pos {
+            continue;
+        }
+        let _ = file.seek(SeekFrom::Start(pos));
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        pos = len;
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines() {
+            let Some((title, url)) = parse_channel_line(line) else {
+                continue;
+            };
+            if !seen.insert(url.clone()) {
+                continue;
+            }
+            seq += 1;
+            let out = opts
+                .output
+                .clone()
+                .unwrap_or_else(|| format!("{title}_{seq}.mp4"));
+            eprintln!("playdl video: 捕获视频号视频 → {out}");
+            let exe = std::env::current_exe().unwrap_or_else(|_| "playdl".into());
+            match Command::new(&exe)
+                .arg("-x")
+                .arg("16")
+                .arg("-o")
+                .arg(&out)
+                .arg(&url)
+                .status()
+            {
+                Ok(st) if st.success() => eprintln!("playdl video: 完成 {out}"),
+                Ok(st) => eprintln!("playdl video: 下载失败（退出码 {:?}）{out}", st.code()),
+                Err(e) => eprintln!("playdl video: 无法启动下载: {e}"),
+            }
+        }
+    }
+}
+
 /// The `playdl video` entry point. Returns a process exit code.
-pub fn run(url_in: &str, opts: VideoOpts) -> i32 {
+pub fn run(url_in: Option<&str>, opts: VideoOpts) -> i32 {
+    // Watch mode: follow a wx_channel (微信视频号下载助手) log and download
+    // every new signed Channels link it captures. The helper owns the
+    // WeChat injection / decryption; PlayDL owns the accelerated download.
+    if let Some(target) = &opts.watch {
+        return watch_mode(target, &opts);
+    }
+    let Some(url_in) = url_in else {
+        eprintln!("playdl video: 请提供视频链接，或使用 --watch 监听视频号日志。");
+        return 2;
+    };
+
     // Normalise share links that yt-dlp's extractors do not recognise:
     //   - Douyin "精选" pages  douyin.com/jingxuan?modal_id=<id>
     //     -> canonical       douyin.com/video/<id>
@@ -382,4 +539,7 @@ pub struct VideoOpts {
     pub ytdlp: Option<PathBuf>,
     /// Optional Netscape-format cookies file for logged-in content.
     pub cookies: Option<PathBuf>,
+    /// Watch a wx_channel log and auto-download new Channels media links.
+    /// `"auto"` probes the usual install locations.
+    pub watch: Option<String>,
 }
