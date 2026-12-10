@@ -1,4 +1,2 @@
 To https://github.com/leeymxz/playdl.git
- ! [rejected]        v0.3.7 -> v0.3.7 (already exists)
-error: failed to push some refs to 'https://github.com/leeymxz/playdl.git'
-hint: Updates were rejected because the tag already exists in the remote.
+ + 51debbf...d95263f v0.3.7 -> v0.3.7 (forced update)

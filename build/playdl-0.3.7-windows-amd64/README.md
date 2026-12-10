@@ -124,6 +124,111 @@ playdl interactive
 playdl --json https://example.com/f
 ```
 
+### 🎬 视频号下载（`wxchannel` / `wx`）
+
+> **这是「下载侧」的能力。** 视频号真正播放地址是**短时效的签名链接**（形如
+> `https://finder.video.qq.com/…/stodownload?encfilekey=…&token=…&sign=…&svrnonce=…`），
+> 由微信自己的私有协议在已登录会话里下发。PlayDL **不去复现这一步**，也不去解视频头部的掩码；
+> 它负责的是后半段：你已经有链接了，让它用满速多连接把文件稳稳拉下来。
+
+```bash
+# 1) 直接粘一条链接
+playdl wxchannel 'https://finder.video.qq.com/251/20302/stodownload?encfilekey=…&token=…'
+
+# 2) 批量：吃常见采集工具导出的清单
+playdl wxchannel items.json -d 视频号 -x 16 --by-author --cover
+
+# 3) 先看看清单里有什么，不下
+playdl wxchannel items.json --list
+```
+
+| 选项 | 作用 |
+|------|------|
+| `-d, --dir <DIR>` | 保存到指定目录 |
+| `-x, --conns <N>` | 每文件连接数，默认 `8`（腾讯 CDN 支持 Range，多连接明显更快） |
+| `--by-author` | 按作者分目录 |
+| `--cover` | 顺带下载封面图 |
+| `--no-referer` | 不发送 `Referer`（个别 CDN 节点更严格时可试） |
+| `--json` | 机器可读输出 |
+| `--list` | 只列清单 |
+| `--template <TPL>` | 文件名模板，占位符 `{author} {title} {id} {res} {dur} {date} {index}`，`/` 分目录；默认 `作者 - 标题` |
+| `-j, --jobs <N>` | 同时下载的条目数，默认 `1`（`>1` 时隐藏进度条，结束后按清单顺序回放每条结果，避免交错） |
+| `--retries <N>` | 单条失败后额外重试次数，默认 `1`（重试历史会一并回放） |
+| `--record <FILE>` | 下载台账路径（默认 `<DIR>/.playdl-wxchannel.jsonl`），用于跨会话去重 |
+| `--no-record` | 本次不写台账 |
+| `--force` | 即使台账已记录为完成也重新下载 |
+| `--export <FILE>` | 把本次结果导出成清单：`.csv` 为带 BOM 的表格，其它后缀为 JSON |
+| `--from <KIND>` | 强制输入格式 `auto/json/csv/har`；`auto` 自动识别 HAR 抓包、CSV 表格、JSON 数组、JSON Lines 与每行一个 URL |
+| `--watch` | 剪贴板监听：后台轮询剪贴板，出现视频号签名链接就自动下载，直到 Ctrl-C。Windows 专用，不注入微信、不装证书 |
+
+**它替你做的几件事**
+
+- **文件名自动整理**：`作者 - 标题.mp4`。标题里常见的换行、`#话题#`、以及 Windows 不允许的
+  `/ \ : * ? " < > |` 全部清理干净，长标题会被截断。只有链接没有标题时，用链接里的
+  `encfilekey` 生成不重复的名字（`wxchannel-Cvvj5Ix3eez3Y79S.mp4`），避免两条视频互相覆盖。
+- **时长单位自动换算**：清单里的 `duration` 可能是秒也可能是毫秒，按文件大小反算码率来判断；
+  `size` / `duration_ms` / `durationMs` 也都认。
+- **失败说人话**：链接过期给「腾讯返回链接已过期（需重新获取）」，而不是一句 HTTP 状态码；
+  链接里的 `svrnonce` 是签发时间，超过一天会先提示你这条大概率已经不能用了。
+- **断点续传 / 重复跳过**：中断后重跑继续传；已有同大小文件直接跳过。
+- **受限内容明确标注**：微信对部分视频加了头部掩码，PlayDL **不会**去还原它，而是原样保存并
+  重命名为 `xxx.masked.mp4`，让你一眼知道这个文件的播放器只有微信自己。
+
+**清单支持四种写法**（都能直接喂进来）
+
+```jsonc
+// 数组、{"items":[…]}、每行一个 JSON（JSON Lines）、或每行一个 URL（# 开头为注释）
+[
+  {
+    "title": "视频标题",
+    "author": "作者名",
+    "video_url": "https://finder.video.qq.com/251/20302/stodownload?encfilekey=…",
+    "cover_url": "https://…/cover.jpg",
+    "size": 207588679,
+    "duration": 266834,
+    "resolution": "1080x1920"
+  }
+]
+```
+字段别名也做了兼容：标题认 `title/desc/description/name`，作者认 `author/nickname/author_name/creator`，
+地址认 `video_url/url/link/media_url/play_url`。
+
+**抓包导入：HAR 与 CSV（推荐拿到链接的方式）**
+
+拿链接这一步 PlayDL 不做，也不该做——不去注入任何客户端、不装证书。规矩的做法是**用你自己的抓包工具**
+（mitmproxy / Fiddler / Charles）看自己的流量，导成文件再喂进来：
+
+- **HAR**：抓包工具导出的 `*.har`（`--from har`）。自动挑出 `finder.video.qq.com` 的
+  `stodownload` 请求与带 `encfilekey` 的媒体响应，按 URL 去重，并从响应体里捞标题、作者、时长。
+- **CSV**：带表头的表格（`--from csv`），表头认中文与英文别名——
+  `标题/author/作者/链接/url/link/时长/duration/大小/size/分辨率/resolution/编号/index`；
+  没有表头就当「每行一个 URL」处理。逗号、引号、CRLF 都按 RFC 4180 解析。
+
+```bash
+# 抓到自己的流量 → 导出 HAR → 直接喂
+playdl wxchannel my_capture.har -d 视频号 -x 16 --template '{author}/{title}' -j 4
+
+# 或导成 CSV 台账后再批量下载
+playdl wxchannel export.csv -d 视频号 --from csv -j 4 --retries 2 --export 视频号/台账.csv
+```
+
+导出的 `台账.csv` 带 UTF-8 BOM、字段用引号包裹，Excel 直接双击就能打开；`--record` 指向的 JSONL
+台账让第二次运行自动跳过已经下好的条目（用签名链接或 ID 做身份），`--force` 可强制重下。
+
+**最省事的「一键」：剪贴板监听（`--watch`）**
+
+开着 PlayDL，在微信里把视频号链接复制一下（用 `wx_channel` 的按钮，或微信自带的「分享 → 复制链接」），
+PlayDL 就自动把它接走下载——全程不往微信里塞代码、不装证书：
+
+```bash
+# 后台挂着，复制链接即下；Ctrl-C 退出
+playdl wxchannel --watch -d 视频号 -x 16 -j 4
+```
+
+它只认形如 `https://finder.video.qq.com/…/stodownload?encfilekey=…` 的签名链接，其它内容忽略；
+已经下过的（台账里有）不会重复下。这是「打开视频号就能顺手存下来」最稳的做法——把麻烦留在微信里那次
+复制上，剩下的交给多连接引擎。
+
 ---
 
 ## 🔧 核心技术
@@ -136,6 +241,7 @@ playdl --json https://example.com/f
 | ✅ **完整性校验** | SHA-256 / BLAKE3 + Reed-Solomon 纠错码 |
 | 💾 **内存恒定** | 直接定位写入，文件多大都不爆内存 |
 | 🌐 **多协议** | HTTP(S) / FTP / Metalink / HLS / DASH |
+| 🎬 **视频号** | `wxchannel` 子命令：签名链接多连接下载、文件名整理、受限内容标注 |
 | 🔌 **SOCKS 代理** | SOCKS4 / SOCKS4a / SOCKS5 |
 | 🪶 **极低内存** | 8 连接仅 6.9 MiB，不到 aria2c 的 1/3 |
 

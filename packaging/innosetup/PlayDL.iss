@@ -71,7 +71,7 @@ Source: "..\..\extensions\chrome\*"; DestDir: "{app}\extensions\chrome"; Flags: 
 Source: "..\..\extensions\firefox\*"; DestDir: "{app}\extensions\firefox"; Flags: ignoreversion recursesubdirs
 
 ; 浏览器扩展一键安装脚本
-Source: "..\..\dist\安装浏览器扩展.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\安装浏览器扩展.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Logo 与图标
 Source: "..\..\docs\logo.png"; DestDir: "{app}"; Flags: ignoreversion
