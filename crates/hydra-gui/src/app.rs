@@ -1131,6 +1131,8 @@ pub enum OptField {
     LoginRemove,
     Sound(usize, bool),
     SoundBrowse(usize),
+    /// Result of the async sound-file picker.
+    SoundPicked(usize, Option<String>),
     SoundPlay(usize),
 }
 
@@ -4454,12 +4456,22 @@ impl App {
                         .unwrap_or_default();
                 }
 
-                let mut dlg = rfd::FileDialog::new().set_file_name(&self.file_info.file_name);
-                if !start_dir.is_empty() {
-                    dlg = dlg.set_directory(&start_dir);
-                }
-                let path = dlg.save_file().map(|p| p.to_string_lossy().into_owned());
-                self.update(Message::FiPathPicked(path))
+                let file_name = self.file_info.file_name.clone();
+                // Async save dialog: the synchronous variant blocks the iced
+                // event loop and the window misses its repaint afterwards
+                // (buttons stay invisible until the window is nudged).
+                Task::perform(
+                    async move {
+                        let mut dlg = rfd::AsyncFileDialog::new().set_file_name(&file_name);
+                        if !start_dir.is_empty() {
+                            dlg = dlg.set_directory(&start_dir);
+                        }
+                        dlg.save_file()
+                            .await
+                            .map(|p| p.path().to_string_lossy().into_owned())
+                    },
+                    Message::FiPathPicked,
+                )
             }
             Message::FiPathPicked(Some(path)) => {
                 self.file_info.set_save_as(&path);
@@ -6229,10 +6241,15 @@ impl App {
             OptField::VirusScanner(v) => s.virus_scanner = v,
             OptField::VirusArgs(v) => s.virus_args = v,
             OptField::BrowseVirus => {
-                let p = rfd::FileDialog::new()
-                    .pick_file()
-                    .map(|p| p.to_string_lossy().into_owned());
-                return self.on_opt_field(OptField::VirusPicked(p));
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .pick_file()
+                            .await
+                            .map(|p| p.path().to_string_lossy().into_owned())
+                    },
+                    |p| Message::OptDraft(OptField::VirusPicked(p)),
+                );
             }
             OptField::VirusPicked(Some(p)) => s.virus_scanner = p,
             OptField::VirusPicked(None) => {}
@@ -6272,10 +6289,19 @@ impl App {
                 }
             }
             OptField::BrowseCatDir => {
-                let p = rfd::FileDialog::new()
-                    .pick_folder()
-                    .map(|p| p.to_string_lossy().into_owned());
-                return self.on_opt_field(OptField::CatDirPicked(p));
+                // Async dialog: the synchronous rfd::FileDialog blocks the
+                // iced event loop while open and the window loses its repaint
+                // after it closes (buttons don't show until the window is
+                // nudged). The async variant runs off the UI thread.
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .pick_folder()
+                            .await
+                            .map(|p| p.path().to_string_lossy().into_owned())
+                    },
+                    |p| Message::OptDraft(OptField::CatDirPicked(p)),
+                );
             }
             OptField::CatDirPicked(Some(p)) => {
                 let sel = self.options.sel_category.clone();
@@ -6321,15 +6347,25 @@ impl App {
                 }
             }
             OptField::SoundBrowse(i) => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Audio", &["wav", "ogg"])
-                    .pick_file()
-                {
-                    if let Some(row) = s.sounds.get_mut(i) {
-                        row.file = p.to_string_lossy().into_owned();
-                    }
+                // Async: the sync dialog blocks the iced loop and the window
+                // misses its repaint afterwards (buttons hidden until nudge).
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .add_filter("Audio", &["wav", "ogg"])
+                            .pick_file()
+                            .await
+                            .map(|p| p.path().to_string_lossy().into_owned())
+                    },
+                    move |p| Message::OptDraft(OptField::SoundPicked(i, p)),
+                );
+            }
+            OptField::SoundPicked(i, Some(p)) => {
+                if let Some(row) = s.sounds.get_mut(i) {
+                    row.file = p;
                 }
             }
+            OptField::SoundPicked(_, None) => {}
             OptField::SoundPlay(i) => {
                 if let Some(row) = s.sounds.get(i) {
                     sounds::play(

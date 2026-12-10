@@ -26,6 +26,59 @@ fn is_direct_media_url(url: &str) -> bool {
         || lower.contains("video.qq.com")
 }
 
+/// True when `url` is a WeChat Channels (视频号) *page* rather than a media
+/// URL: `weixin.qq.com/sph/...`, `channels.weixin.qq.com/...`, `finder...`.
+fn is_wechat_channels_page(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.contains("weixin.qq.com/sph")
+        || lower.contains("channels.weixin.qq.com")
+        || lower.contains("finder.video.qq.com/feed"))
+        && !is_direct_media_url(url)
+}
+
+/// Fetch a page body with the system `curl` (ships on Windows 10+), used to
+/// pull a Channels page's embedded media URL. Returns None on any failure.
+fn fetch_page(url: &str) -> Option<String> {
+    let out = Command::new("curl")
+        .args(["-sL", "--max-time", "25", "-A", BROWSER_UA, url])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+/// Pull the first `finder.video.qq.com/...stodownload?...` URL out of an HTML
+/// blob. The signed URL appears verbatim in the page JSON/JS when present.
+fn extract_finder_url(html: &str) -> Option<String> {
+    const HOST: &str = "finder.video.qq.com";
+    let mut from = 0usize;
+    while let Some(rel) = html[from..].find(HOST) {
+        let idx = from + rel;
+        // Walk back to the scheme.
+        let start = html[..idx]
+            .rfind("https://")
+            .or_else(|| html[..idx].rfind("http://"));
+        if let Some(start) = start {
+            // Walk forward to a delimiter.
+            let rest = &html[idx..];
+            let end = rest
+                .find(|c: char| {
+                    matches!(c, '"' | '\'' | '\\' | ' ' | '\n' | '\r' | '\t' | '<' | '>' | ')')
+                })
+                .map(|e| idx + e)
+                .unwrap_or(html.len());
+            let candidate = &html[start..end];
+            if candidate.contains("stodownload") || candidate.contains("encfilekey") {
+                return Some(candidate.to_string());
+            }
+        }
+        from = idx + HOST.len();
+    }
+    None
+}
+
 /// Rewrite share URLs into the canonical form the extractors accept.
 /// Returns an owned String; the input is returned as-is when no rewrite
 /// applies (or when parsing fails).
@@ -145,8 +198,32 @@ pub fn run(url_in: &str, opts: VideoOpts) -> i32 {
     // Normalise share links that yt-dlp's extractors do not recognise:
     //   - Douyin "精选" pages  douyin.com/jingxuan?modal_id=<id>
     //     -> canonical       douyin.com/video/<id>
-    let url = normalize_share_url(url_in);
-    let url = url.as_str();
+    let normalized = normalize_share_url(url_in);
+
+    // WeChat Channels (视频号) page: try to extract the signed media URL from
+    // the page first. Channels media URLs are self-signed and yt-dlp has no
+    // extractor, but once we have the `finder.video.qq.com/...stodownload`
+    // link the PlayDL engine can range-fetch it at full speed.
+    let resolved_direct: Option<String> = if is_wechat_channels_page(&normalized) {
+        eprintln!("playdl video: 检测到视频号页面，正在解析视频地址…");
+        match fetch_page(&normalized).and_then(|h| extract_finder_url(&h)) {
+            Some(direct) => {
+                eprintln!("playdl video: 已从页面提取到视频直链，开始多线程下载");
+                Some(direct)
+            }
+            None => {
+                eprintln!();
+                eprintln!("playdl video: 无法直接从视频号页面提取视频（该页面需要微信登录态）。");
+                eprintln!("  解决办法：用「微信视频号下载助手」导出直链");
+                eprintln!("  （形如 finder.video.qq.com/.../stodownload?... 的地址），");
+                eprintln!("  然后粘贴给 PlayDL： playdl video \"<直链>\"");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let url = resolved_direct.as_deref().unwrap_or(&normalized);
     // Direct WeChat Channels (视频号) media URLs carry their own signature
     // (encfilekey/token/sign) and yt-dlp has no extractor for them, but the
     // signed URL is a plain HTTP(S) object PlayDL can range-fetch directly.
