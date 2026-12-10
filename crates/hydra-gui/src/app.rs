@@ -119,6 +119,8 @@ pub enum MenuAction {
     OpenSel,
     OpenFolderSel,
     PowerSaveToggle,
+    /// Toggle the built-in WeChat Channels capture (wx_channel integration).
+    WxToggle,
     Shortcuts,
     /// Open the session log in the system's default viewer.
     Logs,
@@ -173,6 +175,7 @@ impl MenuAction {
             MenuAction::OpenSel => "open_sel".into(),
             MenuAction::OpenFolderSel => "open_folder_sel".into(),
             MenuAction::PowerSaveToggle => "power_save".into(),
+            MenuAction::WxToggle => "wx_toggle".into(),
             MenuAction::Shortcuts => "shortcuts".into(),
             MenuAction::Logs => "logs".into(),
             MenuAction::CheckUpdates => "check_updates".into(),
@@ -249,6 +252,7 @@ impl MenuAction {
             "open_sel" => MenuAction::OpenSel,
             "open_folder_sel" => MenuAction::OpenFolderSel,
             "power_save" => MenuAction::PowerSaveToggle,
+            "wx_toggle" => MenuAction::WxToggle,
             "shortcuts" => MenuAction::Shortcuts,
             "logs" => MenuAction::Logs,
             "check_updates" => MenuAction::CheckUpdates,
@@ -942,6 +946,12 @@ pub enum Message {
     AddUrlOk,
     /// Requests arriving from the browser extension over the extbus socket.
     Ext(crate::extbus::ExtEvent),
+    // ---- WeChat Channels auto-download (wx_channel integration) ----
+    /// Toggle the Channels capture helper on/off (starts the wx_channel
+    /// helper in the background and monitors its log for signed media links).
+    WxToggle(bool),
+    /// Periodic scan of the wx_channel log for newly captured links.
+    WxScan,
     // file info
     FiCategory(String),
     /// TheSave As box: one full path, folder and file name.
@@ -1163,6 +1173,100 @@ pub enum SchField {
 
 // ----------------------------------------------------------------------- app
 
+/// State for the built-in WeChat Channels (视频号) capture.
+///
+/// wx_channel is a separate helper that injects into WeChat and decodes
+/// the signed `finder.video.qq.com` links into its log. When enabled,
+/// PlayDL starts it in the background, scans that log every few seconds,
+/// and downloads every new link itself — so the user only opens PlayDL.
+#[derive(Clone, Debug, Default)]
+pub struct WxChannel {
+    pub enabled: bool,
+    pub running: bool,
+    pub log_path: Option<std::path::PathBuf>,
+    pub exe_path: Option<std::path::PathBuf>,
+    /// Signed URLs already acted on (per run).
+    pub seen: std::collections::HashSet<String>,
+    pub captured: u32,
+    pub last_msg: Option<String>,
+}
+
+/// Locate `wx_channel.exe` plus its log in the usual install locations.
+fn find_wx_channel() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    for drive in ["C:", "D:", "E:", "F:"] {
+        for tail in [
+            r"\Program Files\wx_channel_v5.7.23",
+            r"\Program Files\wx_channel",
+            r"\迅雷云盘\微信视频号下载助手-wx_channel v5.7.23",
+            r"\迅雷云盘\微信视频号下载助手-wx_channel v5.6.1",
+        ] {
+            roots.push(std::path::PathBuf::from(format!("{drive}{tail}")));
+        }
+    }
+    for root in roots {
+        let exe = root.join("wx_channel.exe");
+        if exe.exists() {
+            let log = root.join("logs").join("wx_channel.log");
+            return Some((exe, log));
+        }
+    }
+    None
+}
+
+/// Parse a wx_channel `[视频信息] ... 标题=... URL=...` line into
+/// (clean_filename_stem, signed_url).
+fn parse_channel_line(line: &str) -> Option<(String, String)> {
+    if !line.contains("视频信息") || !line.contains("finder.video.qq.com") {
+        return None;
+    }
+    let title = line
+        .split("标题=")
+        .nth(1)
+        .and_then(|s| s.split('|').next())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("视频号视频");
+    let url = line
+        .split("URL=")
+        .nth(1)
+        .and_then(|s| s.split(['|', ' ']).next())
+        .map(|s| s.trim())
+        .filter(|s| s.starts_with("http"))?;
+    let stem: String = title
+        .chars()
+        .map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    let stem = stem.trim().chars().take(80).collect::<String>();
+    Some((
+        if stem.is_empty() { "视频号视频".into() } else { stem },
+        url.to_string(),
+    ))
+}
+
+/// Spawn `playdl -x 16 -o <title>_<seq>.mp4 <url>` detached (no console).
+fn spawn_channel_download(title: &str, url: &str, seq: u32) {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|e| {
+            let dir = e.parent()?.to_path_buf();
+            let bin = dir.join("bin").join("playdl.exe");
+            Some(if bin.exists() { bin } else { dir.join("playdl.exe") })
+        })
+        .filter(|p| p.exists());
+    let Some(exe) = exe else { return };
+    let out = format!("{title}_{seq}.mp4");
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("-x").arg("16").arg("-o").arg(&out).arg(url);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.spawn();
+}
+
 pub struct App {
     pub cfg: ConfigFile,
     pub state: StateFile,
@@ -1203,6 +1307,7 @@ pub struct App {
     pub last_queue_click: Option<(String, Instant)>,
     pub sort: (SortKey, bool),
     pub add_url: AddUrlState,
+    pub wx: WxChannel,
     pub file_info: FileInfoState,
     pub zip_preview: ZipPreviewState,
     pub prog: HashMap<DlId, ProgState>,
@@ -2079,6 +2184,92 @@ impl App {
     /// Launch the `playdl video` command (yt-dlp) for a video-site URL from
     /// the browser extension. Detached: the download runs on its own, so the
     /// GUI stays responsive and the transfer survives window closure.
+    /// Enable the WeChat Channels capture: locate and background-start
+    /// wx_channel, then remember its log for the periodic scanner.
+    fn start_wx_channel(&mut self) {
+        let Some((exe, log)) = find_wx_channel() else {
+            self.wx.enabled = false;
+            self.wx.running = false;
+            self.wx.last_msg =
+                Some("未找到微信视频号下载助手（wx_channel.exe），请先安装".into());
+            return;
+        };
+        // Only launch if not already running.
+        let running = std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq wx_channel.exe"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("wx_channel.exe"))
+            .unwrap_or(false);
+        if !running {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--loopback-only");
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            if cmd.spawn().is_err() {
+                self.wx.enabled = false;
+                self.wx.last_msg = Some(
+                    "启动视频号助手失败（可能需要以管理员身份允许一次 UAC）".into(),
+                );
+                return;
+            }
+        }
+        self.wx.enabled = true;
+        self.wx.running = true;
+        self.wx.exe_path = Some(exe);
+        self.wx.log_path = Some(log);
+        self.wx.seen.clear();
+        self.wx.captured = 0;
+        self.wx.last_msg = Some("视频号自动下载已启用".into());
+        crate::log::info("wx_channel: capture enabled");
+    }
+
+    /// Disable the Channels capture and stop the helper.
+    fn stop_wx_channel(&mut self) {
+        self.wx.enabled = false;
+        self.wx.running = false;
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/IM", "wx_channel.exe", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+        self.wx.last_msg = Some("视频号自动下载已停用".into());
+        crate::log::info("wx_channel: capture disabled");
+    }
+
+    /// Scan the tail of the wx_channel log for newly captured links and
+    /// download each one through the PlayDL engine.
+    fn scan_wx_log(&mut self) {
+        let Some(log) = self.wx.log_path.clone() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&log) else {
+            return;
+        };
+        // Only scan the tail: the log rotates at 5 MB.
+        let start = text.len().saturating_sub(200_000);
+        let tail = &text[start..];
+        for line in tail.lines() {
+            let Some((title, url)) = parse_channel_line(line) else {
+                continue;
+            };
+            if !self.wx.seen.insert(url.clone()) {
+                continue;
+            }
+            self.wx.captured += 1;
+            self.wx.last_msg = Some(format!("已捕获：{title}"));
+            crate::log::info(&format!("wx_channel: download {title}"));
+            spawn_channel_download(&title, &url, self.wx.captured);
+        }
+    }
+
     fn launch_video_download(&mut self, url: String) {
         use std::process::{Command, Stdio};
         // Prefer the CLI beside this binary; fall back to PATH.
@@ -4331,6 +4522,21 @@ impl App {
                 }
             }
 
+            // ------------------------------------------- WeChat Channels
+            Message::WxToggle(on) => {
+                if on {
+                    self.start_wx_channel();
+                } else {
+                    self.stop_wx_channel();
+                }
+                Task::none()
+            }
+            Message::WxScan => {
+                if self.wx.enabled {
+                    self.scan_wx_log();
+                }
+                Task::none()
+            }
             // ------------------------------------------- browser extension
             Message::Ext(ev) => match ev {
                 crate::extbus::ExtEvent::Download(dl, ack) => {
@@ -6165,6 +6371,11 @@ impl App {
                 }
                 let _ = open::that_detached(&path);
                 Task::none()
+            }
+            MenuAction::WxToggle => {
+                // Flip the built-in Channels capture and reflect it in the
+                // tray menu on the next rebuild.
+                self.update(Message::WxToggle(!self.wx.enabled))
             }
             MenuAction::PowerSaveToggle => {
                 self.cfg.settings.power_save = !self.cfg.settings.power_save;

@@ -227,6 +227,7 @@ fn boot() -> (App, Task<Message>) {
         last_click: None,
         sort: (app::SortKey::LastTry, false),
         add_url: app::AddUrlState::default(),
+        wx: app::WxChannel::default(),
         file_info: app::FileInfoState::default(),
         zip_preview: app::ZipPreviewState::default(),
         prog: std::collections::HashMap::new(),
@@ -481,6 +482,12 @@ fn subscription(app: &App) -> Subscription<Message> {
             _ => None,
         }),
     ];
+    // WeChat Channels capture: poll the wx_channel log while enabled.
+    if app.wx.enabled {
+        subs.push(
+            iced::time::every(std::time::Duration::from_secs(2)).map(|_| Message::WxScan),
+        );
+    }
     // Periodic update check (every 6 hours): a long-running instance still
     // notices a new release without needing a restart. The handler is silent
     // unless an update is actually available.

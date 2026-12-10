@@ -104,6 +104,7 @@ fn model(queues: &[String], power_save: bool) -> Vec<Entry> {
             label: tr("Power save mode"),
             checked: power_save,
         },
+        item("视频号自动下载（切换）", MenuAction::WxToggle),
         item("Options", MenuAction::Options),
         item("关于 PlayDL", MenuAction::About),
         Entry::Separator,

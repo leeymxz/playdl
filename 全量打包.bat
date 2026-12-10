@@ -7,7 +7,7 @@ echo ============================================
 echo.
 
 set DIR=%~dp0
-set VER=0.3.8
+set VER=0.3.9
 
 :: ---- 1. 打包 Windows 绿色版 ----
 echo [1/3] 打包 Windows 绿色版...
