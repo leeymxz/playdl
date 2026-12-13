@@ -217,32 +217,62 @@ fn find_wxchannel_log() -> Option<std::path::PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-/// Parse a wx_channel `[视频信息] ... 标题=...  URL=...` line into
-/// (clean_filename_stem, signed_url).
-fn parse_channel_line(line: &str) -> Option<(String, String)> {
-    if !line.contains("视频信息") || !line.contains("finder.video.qq.com") {
+/// Extract a Channels media URL from either log format.
+///   v5.6:  `[视频信息] ID=.. | 标题=.. | URL=https://finder.video.qq.com/..`
+///   v5.7:  `[页面] 视频地址<https://finder.video.qq.com/..>`
+fn extract_channel_url(line: &str) -> Option<String> {
+    if !line.contains("finder.video.qq.com") {
         return None;
     }
-    let title = line
-        .split("标题=")
-        .nth(1)
-        .and_then(|s| s.split('|').next())
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("视频号视频");
-    let url = line
-        .split("URL=")
-        .nth(1)
-        .and_then(|s| s.split(['|', ' ']).next())
-        .map(|s| s.trim())
-        .filter(|s| s.starts_with("http"))?;
-    // Filenames cannot contain these on Windows.
-    let stem: String = title
+    if let Some(start) = line.find("视频地址<") {
+        let rest = &line[start + "视频地址<".len()..];
+        let end = rest.find('>').unwrap_or(rest.len());
+        let url = rest[..end].trim();
+        if url.starts_with("http") {
+            return Some(url.to_string());
+        }
+    }
+    if let Some(idx) = line.find("URL=") {
+        let rest = &line[idx + 4..];
+        let end = rest
+            .find(|c: char| c == '|' || c == ' ' || c == '>')
+            .unwrap_or(rest.len());
+        let url = rest[..end].trim();
+        if url.starts_with("http") {
+            return Some(url.to_string());
+        }
+    }
+    if let Some(idx) = line.find("https://finder.video.qq.com") {
+        let rest = &line[idx..];
+        let end = rest
+            .find(|c: char| c == '|' || c == ' ' || c == '>')
+            .unwrap_or(rest.len());
+        return Some(rest[..end].trim().to_string());
+    }
+    None
+}
+
+/// Extract a filename stem from `保存文件名<...>` (v5.7) or `标题=...` (v5.6).
+fn extract_channel_title(line: &str) -> Option<String> {
+    let raw = if let Some(start) = line.find("保存文件名<") {
+        let rest = &line[start + "保存文件名<".len()..];
+        let end = rest.find('>').unwrap_or(rest.len());
+        rest[..end].trim().to_string()
+    } else if let Some(idx) = line.find("标题=") {
+        let rest = &line[idx + "标题=".len()..];
+        let end = rest.find('|').unwrap_or(rest.len());
+        rest[..end].trim().to_string()
+    } else {
+        return None;
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let stem: String = raw
         .chars()
         .map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c })
         .collect();
-    let stem = stem.trim().chars().take(80).collect::<String>();
-    Some((if stem.is_empty() { "视频号视频".into() } else { stem }, url.to_string()))
+    Some(stem.trim().chars().take(80).collect())
 }
 
 /// Watch a wx_channel log and download every newly captured Channels link.
@@ -309,8 +339,13 @@ fn watch_mode(target: &str, opts: &VideoOpts) -> i32 {
         }
         pos = len;
         let text = String::from_utf8_lossy(&bytes);
+        let mut last_title = String::from("视频号视频");
         for line in text.lines() {
-            let Some((title, url)) = parse_channel_line(line) else {
+            if let Some(t) = extract_channel_title(line) {
+                last_title = t;
+                continue;
+            }
+            let Some(url) = extract_channel_url(line) else {
                 continue;
             };
             if !seen.insert(url.clone()) {
@@ -320,7 +355,7 @@ fn watch_mode(target: &str, opts: &VideoOpts) -> i32 {
             let out = opts
                 .output
                 .clone()
-                .unwrap_or_else(|| format!("{title}_{seq}.mp4"));
+                .unwrap_or_else(|| format!("{last_title}_{seq}.mp4"));
             eprintln!("playdl video: 捕获视频号视频 → {out}");
             let exe = std::env::current_exe().unwrap_or_else(|_| "playdl".into());
             match Command::new(&exe)

@@ -1189,6 +1189,12 @@ pub struct WxChannel {
     pub seen: std::collections::HashSet<String>,
     pub captured: u32,
     pub last_msg: Option<String>,
+    /// Byte offset already consumed in the log. Enabling records the current
+    /// file length, so only links captured *after* the switch are downloaded
+    /// (otherwise the whole history fires at once).
+    pub offset: u64,
+    /// When the last download was spawned, to throttle bursts.
+    pub last_spawn: Option<std::time::Instant>,
 }
 
 /// Locate `wx_channel.exe` plus its log in the usual install locations.
@@ -1214,34 +1220,68 @@ fn find_wx_channel() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     None
 }
 
-/// Parse a wx_channel `[视频信息] ... 标题=... URL=...` line into
-/// (clean_filename_stem, signed_url).
-fn parse_channel_line(line: &str) -> Option<(String, String)> {
-    if !line.contains("视频信息") || !line.contains("finder.video.qq.com") {
+/// Parse a wx_channel log line for a Channels media URL.
+///
+/// Two formats exist across versions:
+///   v5.6:  `[视频信息] ID=.. | 标题=.. | URL=https://finder.video.qq.com/..`
+///   v5.7:  `[页面] 视频地址<https://finder.video.qq.com/..>`
+fn extract_channel_url(line: &str) -> Option<String> {
+    if !line.contains("finder.video.qq.com") {
         return None;
     }
-    let title = line
-        .split("标题=")
-        .nth(1)
-        .and_then(|s| s.split('|').next())
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("视频号视频");
-    let url = line
-        .split("URL=")
-        .nth(1)
-        .and_then(|s| s.split(['|', ' ']).next())
-        .map(|s| s.trim())
-        .filter(|s| s.starts_with("http"))?;
-    let stem: String = title
+    // v5.7: 视频地址<...>
+    if let Some(start) = line.find("视频地址<") {
+        let rest = &line[start + "视频地址<".len()..];
+        let end = rest.find('>').unwrap_or(rest.len());
+        let url = rest[..end].trim();
+        if url.starts_with("http") {
+            return Some(url.to_string());
+        }
+    }
+    // v5.6: URL=...
+    if let Some(idx) = line.find("URL=") {
+        let rest = &line[idx + 4..];
+        let end = rest
+            .find(|c: char| c == '|' || c == ' ' || c == '>')
+            .unwrap_or(rest.len());
+        let url = rest[..end].trim();
+        if url.starts_with("http") {
+            return Some(url.to_string());
+        }
+    }
+    // Bare URL anywhere in the line.
+    if let Some(idx) = line.find("https://finder.video.qq.com") {
+        let rest = &line[idx..];
+        let end = rest
+            .find(|c: char| c == '|' || c == ' ' || c == '>')
+            .unwrap_or(rest.len());
+        return Some(rest[..end].trim().to_string());
+    }
+    None
+}
+
+/// Extract a filename stem from a `保存文件名<...>` (v5.7) or `标题=...`
+/// (v5.6) log line.
+fn extract_channel_title(line: &str) -> Option<String> {
+    let raw = if let Some(start) = line.find("保存文件名<") {
+        let rest = &line[start + "保存文件名<".len()..];
+        let end = rest.find('>').unwrap_or(rest.len());
+        rest[..end].trim().to_string()
+    } else if let Some(idx) = line.find("标题=") {
+        let rest = &line[idx + "标题=".len()..];
+        let end = rest.find('|').unwrap_or(rest.len());
+        rest[..end].trim().to_string()
+    } else {
+        return None;
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let stem: String = raw
         .chars()
         .map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c })
         .collect();
-    let stem = stem.trim().chars().take(80).collect::<String>();
-    Some((
-        if stem.is_empty() { "视频号视频".into() } else { stem },
-        url.to_string(),
-    ))
+    Some(stem.trim().chars().take(80).collect())
 }
 
 /// Spawn `playdl -x 16 -o <title>_<seq>.mp4 <url>` detached (no console).
@@ -2220,6 +2260,10 @@ impl App {
         self.wx.enabled = true;
         self.wx.running = true;
         self.wx.exe_path = Some(exe);
+        // Start from the current end of the log: only links captured from
+        // now on are downloaded, never the backlog of old videos.
+        self.wx.offset = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+        self.wx.last_spawn = None;
         self.wx.log_path = Some(log);
         self.wx.seen.clear();
         self.wx.captured = 0;
@@ -2244,29 +2288,64 @@ impl App {
         crate::log::info("wx_channel: capture disabled");
     }
 
-    /// Scan the tail of the wx_channel log for newly captured links and
-    /// download each one through the PlayDL engine.
+    /// Scan only the *new* bytes of the wx_channel log for captured links,
+    /// downloading at most one per tick (bursts of a dozen at once swamp the
+    /// machine and mostly duplicate the same video).
     fn scan_wx_log(&mut self) {
+        use std::io::{Read, Seek, SeekFrom};
+
         let Some(log) = self.wx.log_path.clone() else {
             return;
         };
-        let Ok(text) = std::fs::read_to_string(&log) else {
+        let Ok(meta) = std::fs::metadata(&log) else {
             return;
         };
-        // Only scan the tail: the log rotates at 5 MB.
-        let start = text.len().saturating_sub(200_000);
-        let tail = &text[start..];
-        for line in tail.lines() {
-            let Some((title, url)) = parse_channel_line(line) else {
+        let len = meta.len();
+        // Rotated/truncated: restart from the beginning of the new file.
+        if len < self.wx.offset {
+            self.wx.offset = 0;
+        }
+        if len <= self.wx.offset {
+            return;
+        }
+        // Throttle: one download every 3 seconds at most.
+        if let Some(t) = self.wx.last_spawn {
+            if t.elapsed() < std::time::Duration::from_secs(3) {
+                return;
+            }
+        }
+        let Ok(mut file) = std::fs::File::open(&log) else {
+            return;
+        };
+        if file.seek(SeekFrom::Start(self.wx.offset)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return;
+        }
+        self.wx.offset = len;
+
+        let text = String::from_utf8_lossy(&buf);
+        let mut last_title = String::from("视频号视频");
+        for line in text.lines() {
+            if let Some(t) = extract_channel_title(line) {
+                last_title = t;
+                continue;
+            }
+            let Some(url) = extract_channel_url(line) else {
                 continue;
             };
             if !self.wx.seen.insert(url.clone()) {
                 continue;
             }
             self.wx.captured += 1;
-            self.wx.last_msg = Some(format!("已捕获：{title}"));
-            crate::log::info(&format!("wx_channel: download {title}"));
-            spawn_channel_download(&title, &url, self.wx.captured);
+            self.wx.last_msg = Some(format!("已捕获：{last_title}"));
+            crate::log::info(&format!("wx_channel: download {last_title}"));
+            spawn_channel_download(&last_title, &url, self.wx.captured);
+            self.wx.last_spawn = Some(std::time::Instant::now());
+            // One per tick; remaining new lines are handled next scan.
+            break;
         }
     }
 
