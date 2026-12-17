@@ -1197,8 +1197,21 @@ pub struct WxChannel {
     pub last_spawn: Option<std::time::Instant>,
 }
 
-/// Locate `wx_channel.exe` plus its log in the usual install locations.
+/// Locate `wx_channel.exe` plus its log: first the copy bundled with PlayDL
+/// (installed under `wx_channel/`), then standalone installs.
 fn find_wx_channel() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    // 1. Bundled with this PlayDL install: <app>\wx_channel\wx_channel.exe
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let root = dir.join("wx_channel");
+            let wx = root.join("wx_channel.exe");
+            if wx.exists() {
+                let log = root.join("logs").join("wx_channel.log");
+                return Some((wx, log));
+            }
+        }
+    }
+    // 2. Standalone wx_channel installs.
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     for drive in ["C:", "D:", "E:", "F:"] {
         for tail in [
@@ -2243,6 +2256,11 @@ impl App {
         if !running {
             let mut cmd = std::process::Command::new(&exe);
             cmd.arg("--loopback-only");
+            // wx_channel resolves config.yaml / logs / downloads relative
+            // to its working directory.
+            if let Some(dir) = exe.parent() {
+                cmd.current_dir(dir);
+            }
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;

@@ -1,0 +1,31 @@
+# PlayDL 内置视频号助手 - 默认配置
+# 基于 wx_channel (c) 2025 nobiyou - MIT License
+
+port: 2025
+default_port: 2025
+download_dir: downloads
+download_filename_template: ""
+log_file: logs/wx_channel.log
+
+# 离线模式（不连云端）
+cloud_enabled: false
+radar_enabled: false
+auto_open_channels: false
+mcp_enabled: true
+save_page_snapshot: false
+save_page_js: false
+
+# 关键：网页兼容模式（不需要注入 DLL 即可在视频号页面显示下载按钮）
+finder_mode: web
+finder_config: ""
+
+allowed_origins:
+  - 'http://127.0.0.1:2025'
+  - 'http://localhost:2025'
+  - 'http://127.0.0.1:2026'
+  - 'http://localhost:2026'
+  - 'https://channels.weixin.qq.com'
+  - 'https://mp.weixin.qq.com'
+
+# 设备标识：留空（程序首次运行会自动生成）
+machine_id: ""

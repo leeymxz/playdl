@@ -7,7 +7,7 @@
 
 #define MyAppName "PlayDL"
 #define MyAppShortName "PlayDL"
-#define MyAppVersion "0.3.10"
+#define MyAppVersion "0.3.11"
 #define MyAppPublisher "leeymxz"
 #define MyAppURL "https://github.com/leeymxz/playdl"
 #define MyAppExeName "playdl.exe"
@@ -83,6 +83,13 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSING.md"; DestDir: "{app}"; Flags: ignoreversion
+
+; 视频号助手（wx_channel，MIT License）
+Source: "..\wx_channel\wx_channel.exe"; DestDir: "{app}\wx_channel"; Flags: ignoreversion
+Source: "..\wx_channel\config.yaml"; DestDir: "{app}\wx_channel"; Flags: ignoreversion onlyifdoesntexist
+Source: "..\wx_channel\LICENSE"; DestDir: "{app}\wx_channel"; Flags: ignoreversion
+Source: "..\wx_channel\web\*"; DestDir: "{app}\wx_channel\web"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\wx_channel\licenses\*"; DestDir: "{app}\wx_channel\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\PlayDL 下载器"; Filename: "{app}\playdl-gui.exe"; WorkingDir: "{app}"; IconFilename: "{app}\playdl.ico"

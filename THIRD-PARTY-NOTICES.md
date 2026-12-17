@@ -35,7 +35,7 @@ graph, so nothing in this list constrains hydra's own licensing.
 | `anstyle-query` | 1.1.5 | MIT OR Apache-2.0 |
 | `anstyle-wincon` | 3.0.11 | MIT OR Apache-2.0 |
 | `anyhow` | 1.0.104 | MIT OR Apache-2.0 |
-| `arrayref` | 0.3.10 | BSD-2-Clause |
+| `arrayref` | 0.3.11 | BSD-2-Clause |
 | `arrayvec` | 0.7.8 | MIT OR Apache-2.0 |
 | `bitflags` | 2.13.1 | MIT OR Apache-2.0 |
 | `blake3` | 1.8.6 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception |
@@ -121,7 +121,7 @@ graph, so nothing in this list constrains hydra's own licensing.
 | `utf8parse` | 0.2.2 | Apache-2.0 OR MIT |
 | `wasi` | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `webpki-roots` | 1.0.9 | CDLA-Permissive-2.0 |
-| `winapi` | 0.3.10 | MIT/Apache-2.0 |
+| `winapi` | 0.3.11 | MIT/Apache-2.0 |
 | `winapi-i686-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 |
 | `winapi-x86_64-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 |
