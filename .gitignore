@@ -73,3 +73,27 @@ analyze_ext.py
 
 # build output
 build/
+
+# dev/debug helper scripts (never tracked)
+bump*.py
+check_*.py
+find_*.py
+final_check*.py
+make_*.py
+gen_ext_icons.py
+locate_gzip.py
+compare_proto.py
+compat_convert.py
+verify_assets.py
+full_pack.py
+placeholder.py
+rebrand_gui.ps1
+create-rel-*.ps1
+dl-arts-*.ps1
+update-body-*.ps1
+update-release-body.ps1
+upload-*.ps1
+pe.txt
+pe2.txt
+po.txt
+po2.txt
