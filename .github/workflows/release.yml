@@ -81,6 +81,11 @@ jobs:
             cp 下载器菜单.bat "$DIR/" 2>/dev/null || true
           fi
 
+          # 复制浏览器扩展（所有平台）
+          if [ -d extensions ]; then
+            cp -r extensions "$DIR/"
+          fi
+
           # 打包
           if [ "${{ matrix.archive }}" = "zip" ]; then
             7z a "${DIR}.zip" "$DIR/"
