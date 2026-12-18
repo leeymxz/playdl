@@ -1233,6 +1233,92 @@ fn find_wx_channel() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     None
 }
 
+/// PID of the process listening on the wx_channel proxy port (2025), if any.
+fn wx_channel_pid() -> Option<u32> {
+    let out = std::process::Command::new("netstat")
+        .args(["-ano"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.contains(":2025") && (line.contains("LISTENING") || line.contains("listening")) {
+            if let Some(pid) = line.split_whitespace().last().and_then(|t| t.parse::<u32>().ok()) {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+/// Confirm a PID really belongs to wx_channel.exe.
+fn pid_is_wx_channel(pid: u32) -> bool {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output();
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).contains("wx_channel.exe"),
+        Err(_) => false,
+    }
+}
+
+/// Executable path of a running process (wmic first, PowerShell fallback).
+fn pid_exe_path(pid: u32) -> Option<std::path::PathBuf> {
+    if let Ok(out) = std::process::Command::new("wmic")
+        .args(["process", "where", &format!("ProcessId={pid}"), "get", "ExecutablePath", "/value"])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some(v) = line.trim().strip_prefix("ExecutablePath=") {
+                let v = v.trim().trim_matches('"');
+                if !v.is_empty() && std::path::Path::new(v).exists() {
+                    return Some(std::path::PathBuf::from(v));
+                }
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &format!("(Get-Process -Id {pid}).Path")])
+        .output()
+    {
+        let v = String::from_utf8_lossy(&out.stdout).trim().trim_matches('"').to_string();
+        if !v.is_empty() && std::path::Path::new(&v).exists() {
+            return Some(std::path::PathBuf::from(v));
+        }
+    }
+    None
+}
+
+/// Read the last ERR/WRN lines of the wx_channel log to explain a failed start.
+fn tail_log_errors(path: &std::path::Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return "无法读取日志".to_string()
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(4096);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return "无法读取日志".to_string();
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return "无法读取日志".to_string();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let errs: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("ERR") || l.contains("WRN") || l.contains("失败") || l.contains("错误"))
+        .rev()
+        .take(2)
+        .collect();
+    if errs.is_empty() {
+        text.lines().rev().next().unwrap_or("").trim().to_string()
+    } else {
+        errs.join(" | ")
+    }
+}
+
 /// Parse a wx_channel log line for a Channels media URL.
 ///
 /// Two formats exist across versions:
@@ -2237,8 +2323,9 @@ impl App {
     /// Launch the `playdl video` command (yt-dlp) for a video-site URL from
     /// the browser extension. Detached: the download runs on its own, so the
     /// GUI stays responsive and the transfer survives window closure.
-    /// Enable the WeChat Channels capture: locate and background-start
-    /// wx_channel, then remember its log for the periodic scanner.
+    /// Enable the WeChat Channels capture: locate wx_channel (or reuse the
+    /// running one) and background-start it, then remember its log for the
+    /// periodic scanner.
     fn start_wx_channel(&mut self) {
         let Some((exe, log)) = find_wx_channel() else {
             self.wx.enabled = false;
@@ -2247,33 +2334,65 @@ impl App {
                 Some("未找到微信视频号下载助手（wx_channel.exe），请先安装".into());
             return;
         };
-        // Only launch if not already running.
-        let running = std::process::Command::new("tasklist")
-            .args(["/FI", "IMAGENAME eq wx_channel.exe"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("wx_channel.exe"))
-            .unwrap_or(false);
-        if !running {
-            let mut cmd = std::process::Command::new(&exe);
-            cmd.arg("--loopback-only");
-            // wx_channel resolves config.yaml / logs / downloads relative
-            // to its working directory.
-            if let Some(dir) = exe.parent() {
-                cmd.current_dir(dir);
+        // If the proxy port is already serving, wx_channel is running — reuse
+        // that instance (and, when possible, its own log) instead of launching
+        // a second one that would die on the bind error.
+        if let Some(pid) = wx_channel_pid().filter(|p| pid_is_wx_channel(*p)) {
+            let running_log = pid_exe_path(pid)
+                .map(|p| p.parent().unwrap_or(p.as_path()).join("logs").join("wx_channel.log"))
+                .unwrap_or(log);
+            self.wx.enabled = true;
+            self.wx.running = true;
+            self.wx.exe_path = Some(exe);
+            self.wx.offset = std::fs::metadata(&running_log)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            self.wx.last_spawn = None;
+            self.wx.log_path = Some(running_log);
+            self.wx.seen.clear();
+            self.wx.captured = 0;
+            self.wx.last_msg = Some("视频号自动下载已启用（wx_channel 已在运行）".into());
+            crate::log::info("wx_channel: reuse running instance");
+            return;
+        }
+        // Not running: launch it in the background.
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--loopback-only");
+        // wx_channel resolves config.yaml / logs / downloads relative
+        // to its working directory.
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if cmd.spawn().is_err() {
+            self.wx.enabled = false;
+            self.wx.last_msg = Some(
+                "启动视频号助手失败（可能需要以管理员身份允许一次 UAC）".into(),
+            );
+            return;
+        }
+        // Give it a moment to bind the proxy port; if it dies immediately the
+        // log holds the reason (port in use, firewall, missing permission...).
+        let mut up = false;
+        for _ in 0..15 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if wx_channel_pid().is_some() {
+                up = true;
+                break;
             }
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            if cmd.spawn().is_err() {
-                self.wx.enabled = false;
-                self.wx.last_msg = Some(
-                    "启动视频号助手失败（可能需要以管理员身份允许一次 UAC）".into(),
-                );
-                return;
-            }
+        }
+        if !up {
+            let reason = tail_log_errors(&log);
+            self.wx.enabled = false;
+            self.wx.running = false;
+            self.wx.last_msg = Some(format!("视频号助手启动失败：{reason}"));
+            crate::log::warn(&format!("wx_channel: start failed: {reason}"));
+            return;
         }
         self.wx.enabled = true;
         self.wx.running = true;
